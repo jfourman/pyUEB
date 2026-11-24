@@ -49,6 +49,7 @@ These are typically huge and safely regeneratable:
 
 - `DerivedDataCache/`
 - `Intermediate/`
+- `Intermediate/` directories under `Plugins/` (plugin binaries are included)
 - `Binaries/`
 - `Saved/` *(excluded by default; can be included with a flag)*
 - `Build/` *(excluded by default; can be included with a flag)*
@@ -201,6 +202,29 @@ Example:
 	- Content/Movies/
 	- Docs/Temp/
 	- *.tmp
+
+## Per-project backup config
+
+Place an optional `.pyueb.json` next to the `.uproject`.
+
+```json
+{
+  "include": ["Build/Windows/Application.ico"],
+  "extra": [
+    {"source": "../Project-Docs", "destination": "Project-Docs"},
+    {
+      "source": "C:/ProgramData/MyProject/Data/Main.db",
+      "destination": "Databases/Data/Main.db",
+      "database": true
+    }
+  ]
+}
+```
+
+- `include` lists individual files to keep at their original project paths, even when an exclusion would normally skip them.
+- `extra` accepts files or folders. Relative sources resolve from the project directory. Destinations are relative to the backup target, alongside the backed-up project folder. Extra folders are copied independently of project exclusions.
+- For `database: true` on Windows, close the editor, game, and database tools before running. pyUEB holds a read handle that denies writes while it checks and copies the database. An active writer or a nonempty WAL or rollback journal fails that entry. Database entries are refreshed on every run and copied independently.
+- Missing configured paths and copy failures return a nonzero exit code. Use `--dry-run` to preview the source-to-destination mappings. To restore an extra, copy it from the configured backup destination back to its original source location.
 
 ## Status
 

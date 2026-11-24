@@ -28,8 +28,12 @@ PowerShell examples (double backslash for example only):
 
 import argparse
 import fnmatch
+import json
 import os
 import shutil
+import stat
+import tempfile
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -44,6 +48,7 @@ DEFAULT_EXCLUDES = [
     "Binaries/",
     "DerivedDataCache/",
     "Intermediate/",
+    "Plugins/*/Intermediate/",
     ".vs/",
     ".idea/",
     ".vscode/",
@@ -122,7 +127,8 @@ def load_ignore_file(project_root: Path) -> list[str]:
 # -----------------------------------------------------------------------------
 # True if rel path matches any pattern.
 # Rules:
-#  - Directory patterns end in "/": they match the directory and everything under it
+#  - Directory patterns end in "/": literal paths match by prefix, and wildcard
+#    paths match directories during traversal so their contents can be pruned.
 #  - Other patterns use fnmatch: "*.sln", "Config/*.ini", etc.
 # -----------------------------------------------------------------------------
 def match_any(rel: str, patterns: list[str]) -> bool:
@@ -134,8 +140,9 @@ def match_any(rel: str, patterns: list[str]) -> bool:
             continue
 
         if pat_norm.endswith("/"):
-            # Directory match by prefix
             if rel == pat_norm[:-1] or rel.startswith(pat_norm):
+                return True
+            if rel.endswith("/") and fnmatch.fnmatch(rel, pat_norm):
                 return True
         else:
             if fnmatch.fnmatch(rel, pat_norm):
@@ -177,6 +184,139 @@ class Stats:
     bytes_excluded: int = 0 # total size excluded by pattern
     failed: int = 0         # files that failed to copy (permissions, locks)
 
+@dataclass(frozen=True)
+class Extra:
+    source: Path
+    destination: Path
+    database: bool
+
+
+def load_backup_config(source: Path, target: Path) -> tuple[set[Path], list[Extra]]:
+    config_path = source / ".pyueb.json"
+    if not config_path.exists():
+        return set(), []
+
+    config = json.loads(config_path.read_text(encoding="utf-8-sig"))
+    if not isinstance(config, dict) or set(config) - {"include", "extra"}:
+        raise ValueError("Expected a config object with optional include and extra lists.")
+
+    def entries(key):
+        values = config.get(key, [])
+        if not isinstance(values, list):
+            raise ValueError(f"{key} must be a list.")
+        return values
+
+    def relative_path(value):
+        if not isinstance(value, str):
+            raise ValueError("Expected a relative path string.")
+        path = Path(value)
+        if path.anchor or not path.parts or ".." in path.parts or ":" in value:
+            raise ValueError(f"Expected a relative path inside the backup: {value}")
+        return path
+
+    includes = set()
+    for value in entries("include"):
+        path = relative_path(value)
+        if not (source / path).is_file() or not (source / path).resolve().is_relative_to(source):
+            raise ValueError(f"Included project file is missing or outside the project: {path}")
+        includes.add(path)
+
+    extras = []
+    reserved = [(target / source.name).resolve()]
+    for item in entries("extra"):
+        if not isinstance(item, dict) or not {"source", "destination"} <= item.keys() or item.keys() - {"source", "destination", "database"}:
+            raise ValueError("Each extra requires source and destination, with an optional database flag.")
+        if not isinstance(item["source"], str) or not item["source"].strip():
+            raise ValueError("An extra source must be a nonempty path string.")
+        path = (source / item["source"]).resolve()
+        destination = (target / relative_path(item["destination"])).resolve()
+        database = item.get("database", False)
+        if not isinstance(database, bool):
+            raise ValueError("database must be true or false.")
+        if not path.is_file() and not (not database and path.is_dir()):
+            raise ValueError(f"Required backup source is missing or has the wrong type: {path}")
+        if path.is_relative_to(target) or target.is_relative_to(path):
+            raise ValueError(f"Extra source overlaps the backup target: {path}")
+        if not destination.is_relative_to(target) or destination == target or any(
+            destination.is_relative_to(other) or other.is_relative_to(destination)
+            for other in reserved
+        ):
+            raise ValueError(f"Extra destination overlaps another backup path or escapes the target: {destination}")
+        reserved.append(destination)
+        extras.append(Extra(path, destination, database))
+
+    return includes, extras
+
+
+@contextmanager
+def offline_database(source: Path):
+    """Hold a Windows read handle that denies writes and deletion during the copy."""
+    if os.name != "nt":
+        raise OSError("Offline database copying is supported on Windows only.")
+
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    open_file = kernel.CreateFileW
+    open_file.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                          wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    open_file.restype = wintypes.HANDLE
+    close_handle = kernel.CloseHandle
+    close_handle.argtypes = [wintypes.HANDLE]
+    generic_read = 0x80000000
+    share_read = 1
+    open_existing = 3
+    handle = open_file(str(source), generic_read, share_read, None, open_existing, 0, None)
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+
+    try:
+        for suffix in ("-wal", "-journal"):
+            sidecar = source.with_name(source.name + suffix)
+            try:
+                size = sidecar.stat().st_size
+            except FileNotFoundError:
+                continue
+            if size:
+                raise OSError(f"Database has a nonempty transaction file: {sidecar}")
+        yield
+    finally:
+        close_handle(handle)
+
+
+def copy_file(source: Path, destination: Path):
+    """Stage next to the destination so replacement stays on the same filesystem."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as staged:
+        temporary_path = Path(staged.name)
+    try:
+        shutil.copy2(source, temporary_path)
+        # Windows cannot replace a read-only destination, such as a Git object.
+        original_mode = None
+        if os.name == "nt":
+            try:
+                mode = destination.stat().st_mode
+                if not mode & stat.S_IWRITE:
+                    destination.chmod(mode | stat.S_IWRITE)
+                    original_mode = mode
+            except FileNotFoundError:
+                pass
+        try:
+            temporary_path.replace(destination)
+        except OSError:
+            if original_mode is not None:
+                destination.chmod(original_mode)
+            raise
+    finally:
+        try:
+            temporary_path.unlink(missing_ok=True)
+        except PermissionError:
+            # copy2 can mark the staging file read-only before a failed replace.
+            temporary_path.chmod(stat.S_IREAD | stat.S_IWRITE)
+            temporary_path.unlink()
+
+
 # -----------------------------------------------------------------------------
 # Backup a project folder to: <target>/<ProjectFolderName>/
 #  - Walk the source tree
@@ -184,17 +324,22 @@ class Stats:
 #  - Copy only changed files
 #  - If force_copy=True, copy all eligible files (FULL backup mode)
 # -----------------------------------------------------------------------------
-def backup_project(source: Path, target: Path, excludes: list[str], dry_run: bool, verbose: bool, force_copy: bool, size_summary: bool) -> None:
+def backup_project(source: Path, target: Path, excludes: list[str], dry_run: bool, verbose: bool, force_copy: bool, size_summary: bool) -> int:
     stats = Stats()
 
     source = source.resolve()
     target = target.resolve()
 
-    if not source.exists():
-        raise FileNotFoundError(f"Source path does not exist: {source}")
+    if not source.is_dir():
+        raise ValueError(f"Source is not a directory: {source}")
+    includes, extras = load_backup_config(source, target)
 
     # Keep backups clean: each project gets its own folder under target
-    target_root = target / source.name
+    target_root = (target / source.name).resolve()
+    if not target_root.is_relative_to(target) or target_root == target or (
+        target_root.is_relative_to(source) or source.is_relative_to(target_root)
+    ):
+        raise ValueError(f"Project backup overlaps the source or escapes the target: {target_root}")
     if not dry_run:
         target_root.mkdir(parents=True, exist_ok=True)
 
@@ -210,7 +355,33 @@ def backup_project(source: Path, target: Path, excludes: list[str], dry_run: boo
             print(f"  - {p}")
         print("=====================\n")
 
-    for root, dirs, files in os.walk(source):
+    def record_failure(error):
+        stats.failed += 1
+        print(f"[FAILED] {error}")
+
+    def back_up_file(src_file, dst_file, label, database=False):
+        stats.scanned += 1
+        try:
+            with offline_database(src_file) if database else nullcontext():
+                if force_copy or database or should_copy(src_file, dst_file):
+                    size = src_file.stat().st_size
+                    if dry_run:
+                        print(f"[WOULD COPY] {label}")
+                    else:
+                        copy_file(src_file, dst_file)
+                        if verbose:
+                            print(f"[COPIED] {label}")
+                    stats.copied += 1
+                    stats.bytes_copied += size
+                else:
+                    stats.bytes_skipped += src_file.stat().st_size
+                    stats.skipped += 1
+                    if verbose:
+                        print(f"[SKIP] {label}")
+        except OSError as error:
+            record_failure(f"{src_file}: {error}")
+
+    for root, dirs, files in os.walk(source, onerror=record_failure):
         root_p = Path(root)
         rel_root = norm_rel(str(root_p.relative_to(source)))
 
@@ -225,7 +396,13 @@ def backup_project(source: Path, target: Path, excludes: list[str], dry_run: boo
                 # Optionally compute excluded folder size (expensive)
                 if size_summary:
                     try:
-                        stats.bytes_excluded += get_folder_size_bytes(root_p / d)
+                        excluded_dir = Path(rel_dir)
+                        included_bytes = sum(
+                            (source / path).stat().st_size
+                            for path in includes
+                            if path.is_relative_to(excluded_dir)
+                        )
+                        stats.bytes_excluded += get_folder_size_bytes(root_p / d) - included_bytes
                     except OSError:
                         pass
         for d in pruned_dirs:
@@ -241,6 +418,8 @@ def backup_project(source: Path, target: Path, excludes: list[str], dry_run: boo
             rel_file = norm_rel(str(src_file.relative_to(source)))
 
             # Exclude files by pattern
+            if Path(rel_file) in includes:
+                continue
             if match_any(rel_file, all_excludes):
                 stats.excluded += 1
                 try:
@@ -251,48 +430,33 @@ def backup_project(source: Path, target: Path, excludes: list[str], dry_run: boo
                     print(f"[EXCLUDE] {rel_file}")
                 continue
 
-            stats.scanned += 1
-            dst_file = target_root / Path(rel_file)
-            
-            # Actually copy
-            #  - Incremental mode: copy only if changed
-            #  - Full mode: always copy eligible files
-            if force_copy or should_copy(src_file, dst_file):
-                file_size = src_file.stat().st_size
-                stats.copied += 1
-                stats.bytes_copied += file_size
+            back_up_file(src_file, target_root / Path(rel_file), rel_file)
 
-                if dry_run:
-                    print(f"[WOULD COPY] {rel_file}")
-                else:
-                    try:
-                        dst_file.parent.mkdir(parents=True, exist_ok=True)
-                        shutil.copy2(src_file, dst_file)
-                        if verbose:
-                            print(f"[COPIED] {rel_file}")
-                    except PermissionError as e:
-                        stats.failed += 1
-                        if verbose:
-                            print(f"[FAILED] {rel_file} (permission denied)")
-                    except OSError as e:
-                        stats.failed += 1
-                        if verbose:
-                            print(f"[FAILED] {rel_file} ({e})")
-            else:
-                stats.skipped += 1
-                try:
-                    stats.bytes_skipped += src_file.stat().st_size
-                except OSError:
-                    pass
-                if verbose:
-                    print(f"[SKIP] {rel_file}")
+    for path in sorted(includes):
+        print(f"[INCLUDE] {source / path} -> {target_root / path}")
+        back_up_file(source / path, target_root / path, path)
+
+    for extra in extras:
+        copied_before = stats.bytes_copied
+        print(f"[EXTRA] {extra.source} -> {extra.destination}")
+        if extra.source.is_dir():
+            for root, _, files in os.walk(extra.source, onerror=record_failure):
+                folder = Path(root)
+                destination = extra.destination / folder.relative_to(extra.source)
+                if not dry_run:
+                    destination.mkdir(parents=True, exist_ok=True)
+                for name in files:
+                    back_up_file(folder / name, destination / name, destination / name)
+        else:
+            back_up_file(extra.source, extra.destination, extra.destination, extra.database)
+        print(f"[EXTRA SIZE] {format_bytes(stats.bytes_copied - copied_before)}")
 
     print("\n=== Backup Summary ===")
     print(f"Mode:     {'FULL' if force_copy else 'INCREMENTAL'}")
     print(f"Source:   {source}")
     print(f"Target:   {target_root}")
     print(f"Scanned:  {stats.scanned}")
-    print(f"Copied:   {stats.copied}")
+    print(f"{'Would copy' if dry_run else 'Copied'}: {stats.copied}")
     print(f"Skipped:  {stats.skipped}")
     print(f"Excluded: {stats.excluded}")
     print(f"Failed:   {stats.failed}")
@@ -313,10 +477,12 @@ def backup_project(source: Path, target: Path, excludes: list[str], dry_run: boo
     if dry_run:
         print("[DRY RUN] No files were copied.")
 
+    return int(stats.failed > 0)
+
 # -----------------------------------------------------------------------------
 # 
 # -----------------------------------------------------------------------------
-def main() -> None:
+def main() -> int:
     ap = argparse.ArgumentParser(description="Fast incremental backup for Unreal Engine project folders.")
     ap.add_argument("source", help="Path to UE project folder (contains .uproject).")
     ap.add_argument("target", help="Directory where backups should be stored.")
@@ -342,18 +508,21 @@ def main() -> None:
     if args.exclude_engine:
         excludes.append("Engine/")
 
-    backup_project(
-        source=Path(args.source),
-        target=Path(args.target),
-        excludes=excludes,
-        dry_run=args.dry_run,
-        verbose=args.verbose,
-        force_copy=args.full,
-        size_summary=args.size_summary
-    )
+    try:
+        return backup_project(
+            source=Path(args.source),
+            target=Path(args.target),
+            excludes=excludes,
+            dry_run=args.dry_run,
+            verbose=args.verbose,
+            force_copy=args.full,
+            size_summary=args.size_summary,
+        )
+    except (OSError, ValueError) as error:
+        ap.exit(1, f"Backup failed: {error}\n")
 
 # -----------------------------------------------------------------------------
 # 
 # -----------------------------------------------------------------------------
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
