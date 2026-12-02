@@ -226,6 +226,25 @@ Place an optional `.pyueb.json` next to the `.uproject`.
 - For `database: true` on Windows, close the editor, game, and database tools before running. pyUEB holds a read handle that denies writes while it checks and copies the database. An active writer or a nonempty WAL or rollback journal fails that entry. Database entries are refreshed on every run and copied independently.
 - Missing configured paths and copy failures return a nonzero exit code. Use `--dry-run` to preview the source-to-destination mappings. To restore an extra, copy it from the configured backup destination back to its original source location.
 
+## Remove backup-only project files
+
+Preview with `--delete --dry-run`. The preview lists each candidate and the total
+file size. Run with `--delete` alone to permanently remove those files after a
+successful copy pass. By default, backup-only files are retained.
+
+Deletion covers eligible files inside the backed-up project folder. It preserves
+excluded paths, Git metadata, external backup locations, and empty directories.
+A moved or renamed asset is eligible for deletion at its old path. Use this
+option only when the live project is the copy you want the backup to follow.
+
+For example, preview a cleanup and then run it against the same project and
+backup destination:
+
+```powershell
+python pyUEB.py "D:/Projects/MyProject" "G:/Backups" --delete --dry-run
+python pyUEB.py "D:/Projects/MyProject" "G:/Backups" --delete
+```
+
 ## Status
 
 ### ALPHA

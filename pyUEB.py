@@ -16,7 +16,7 @@ Goal:
 Backup style:
 - Incremental mirror copy:
   - Only copy files that changed (based on size + modified time)
-  - Does NOT delete files from the backup target  
+  - Keeps backup-only files unless --delete is enabled
 
 PowerShell examples (double backslash for example only):
   python backup_unreal.py "D:\\repo\\UE5.7.1\\[projectName]" "J:\\Backups" --dry-run --verbose
@@ -324,7 +324,7 @@ def copy_file(source: Path, destination: Path):
 #  - Copy only changed files
 #  - If force_copy=True, copy all eligible files (FULL backup mode)
 # -----------------------------------------------------------------------------
-def backup_project(source: Path, target: Path, excludes: list[str], dry_run: bool, verbose: bool, force_copy: bool, size_summary: bool) -> int:
+def backup_project(source: Path, target: Path, excludes: list[str], dry_run: bool, verbose: bool, force_copy: bool, size_summary: bool, delete: bool = False) -> int:
     stats = Stats()
 
     source = source.resolve()
@@ -332,10 +332,14 @@ def backup_project(source: Path, target: Path, excludes: list[str], dry_run: boo
 
     if not source.is_dir():
         raise ValueError(f"Source is not a directory: {source}")
+    if delete and not any(path.is_file() for path in source.glob("*.uproject")):
+        raise ValueError("--delete requires a .uproject file in the source directory.")
     includes, extras = load_backup_config(source, target)
 
     # Keep backups clean: each project gets its own folder under target
     target_root = (target / source.name).resolve()
+    if delete and target_root != target / source.name:
+        raise ValueError("--delete requires a project backup directory without redirection.")
     if not target_root.is_relative_to(target) or target_root == target or (
         target_root.is_relative_to(source) or source.is_relative_to(target_root)
     ):
@@ -451,6 +455,56 @@ def backup_project(source: Path, target: Path, excludes: list[str], dry_run: boo
             back_up_file(extra.source, extra.destination, extra.destination, extra.database)
         print(f"[EXTRA SIZE] {format_bytes(stats.bytes_copied - copied_before)}")
 
+    if delete:
+        deleted = deleted_bytes = 0
+        candidates = []
+        if not stats.failed and target_root.is_dir():
+            deletion_excludes = all_excludes + [".git/", ".git"]
+            for root, dirs, files in os.walk(target_root, onerror=record_failure):
+                folder = Path(root)
+                for name in dirs[:]:
+                    path = folder / name
+                    relative_dir = path.relative_to(target_root).as_posix() + "/"
+                    if match_any(relative_dir, deletion_excludes) or path.resolve() != path:
+                        dirs.remove(name)
+                for name in files:
+                    path = folder / name
+                    relative = path.relative_to(target_root)
+                    if match_any(relative.as_posix(), deletion_excludes):
+                        continue
+                    try:
+                        metadata = path.lstat()
+                        attributes = getattr(metadata, "st_file_attributes", 0)
+                        if not stat.S_ISREG(metadata.st_mode) or attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                            continue
+                        try:
+                            (source / relative).lstat()
+                        except FileNotFoundError:
+                            candidates.append((path, relative, metadata.st_size))
+                    except OSError as error:
+                        record_failure(f"{path}: {error}")
+        if stats.failed:
+            print("[DELETE SKIPPED] Backup or deletion scan reported failures.")
+        else:
+            for path, relative, size in candidates:
+                try:
+                    # Recheck the source and destination after planning the deletion.
+                    if path.resolve() != path:
+                        raise OSError("Backup file is redirected")
+                    try:
+                        (source / relative).lstat()
+                        continue
+                    except FileNotFoundError:
+                        pass
+                    if not dry_run:
+                        path.unlink()
+                    print(f"[{'WOULD DELETE' if dry_run else 'DELETED'}] {relative.as_posix()} ({size:,} bytes)")
+                    deleted += 1
+                    deleted_bytes += size
+                except OSError as error:
+                    record_failure(f"{path}: {error}")
+        print(f"{'Would delete' if dry_run else 'Deleted'}: {deleted:,} files ({format_bytes(deleted_bytes)})")
+
     print("\n=== Backup Summary ===")
     print(f"Mode:     {'FULL' if force_copy else 'INCREMENTAL'}")
     print(f"Source:   {source}")
@@ -475,7 +529,7 @@ def backup_project(source: Path, target: Path, excludes: list[str], dry_run: boo
         print("Size summary: disabled (use --size-summary)")
 
     if dry_run:
-        print("[DRY RUN] No files were copied.")
+        print("[DRY RUN] No files were changed." if delete else "[DRY RUN] No files were copied.")
 
     return int(stats.failed > 0)
 
@@ -488,6 +542,7 @@ def main() -> int:
     ap.add_argument("target", help="Directory where backups should be stored.")
     ap.add_argument("--full", action="store_true", help="FULL backup mode: copy all eligible files (ignores incremental checks).")
     ap.add_argument("--dry-run", action="store_true", help="Print actions without copying files.")
+    ap.add_argument("--delete", action="store_true", help="Remove eligible backup-only project files after a successful copy pass.")
     ap.add_argument("--verbose", action="store_true", help="Print excludes and per-file decisions.")
     ap.add_argument("--size-summary", action="store_true", help="Compute excluded folder sizes for detailed size/delta reporting (slower).")
     # Saved/ and Build/ are excluded by default for speed. Can include them if needed.
@@ -517,6 +572,7 @@ def main() -> int:
             verbose=args.verbose,
             force_copy=args.full,
             size_summary=args.size_summary,
+            delete=args.delete,
         )
     except (OSError, ValueError) as error:
         ap.exit(1, f"Backup failed: {error}\n")
